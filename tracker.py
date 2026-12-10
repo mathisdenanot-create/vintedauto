@@ -69,6 +69,21 @@ DEFAULT_CONFIG = {
     "niche_risque_invendu_pct": 0.10,# réserve pour les pièces qui ne partent pas
     "niche_couts_pct": 0.05,         # coûts opérationnels estimés
     "exploration_pause_s": 20,       # exploration publique hors filtres : une recherche à la fois
+    "opportunite_prix_min": 25,      # Opportunités et pépites : prix médian minimum (en dessous, pas de bénéfice)
+    "pepite_pause_s": 45,            # pépites : une action (mesure ou vérifications) toutes les N s
+    "pepite_offre_max": 15000,       # au-delà de N annonces sur Vinted, la marque est « grand public »
+    "pepite_offre_min": 300,         # en dessous, trop confidentielle (trop peu d'annonces pour acheter)
+    "pepite_remesure_jours": 14,     # une marque confidentielle est re-mesurée après N jours
+    "pepite_pages_max": 5,           # découverte : pages lues par recherche avant de recommencer
+    "pepite_requete_pause_h": 3,     # découverte : délai minimal avant de relancer la même recherche
+    "pepite_exploration": 1.0,       # découverte : part d'essai des recherches peu tentées (0 = que les meilleures)
+    "pepite_vues_min": 3,            # annonces vues avant de mesurer une marque
+    "pepite_verifs_par_tour": 3,     # pages d'annonces vérifiées par tour
+    "pepite_verif_heures": 8,        # délai avant de vérifier une annonce suivie (puis entre deux vérifications)
+    "pepite_rafraichir_heures": 12,  # rafraîchissement de l'échantillon d'une marque en observation
+    "pepite_resolues_min": 10,       # annonces « résolues » (vendues, retirées ou > 7 j) avant de classer
+    "pepite_ventes_prix": 8,         # ventes minimum pour afficher un prix de vente
+    # Achat automatique : volontairement désactivé tant que l'utilisateur ne l'active pas.
     "purchase_enabled": False,
     "purchase_poll_seconds": 2,
     "purchase_global_kill_switch": False,
@@ -263,104 +278,8 @@ def migrate_filters(con, cols, tcols):
 # ---------------------------------------------------------------- client Vinted
 
 class Vinted:
-    """Session anonyme : récupère les cookies de www.vinted.xx puis appelle api.vinted.xx (API de sept. 2026)."""
-
     def __init__(self, domain, cfg):
-        self.domain = domain                       # ex. www.vinted.fr
-        self.base = f"https://{domain}"            # site public (pages d'annonces)
-        root = domain[4:] if domain.startswith("www.") else domain
-        self.api = f"https://api.{root}"           # passerelle JSON (recherche)
-        self.cfg = cfg
-        if HAS_CFFI:
-            self.s = http.Session(impersonate="chrome")
-        else:
-            self.s = http.Session()
-            self.s.headers.update({"User-Agent": UA})
-        self.s.headers.update({"Accept-Language": "fr-FR,fr;q=0.9,en;q=0.8"})
-        self.ready = False
-        self.csrf = None
-        self.last_status = None
-        # True : réessaie lui-même après 401/403/429 (analyse de fond). Le flux direct le met à False :
-        # il gère l'attente (Retry-After, backoff) et l'affiche dans son état de santé.
-        self.inline_retry = True
-        # Le mode direct peut démarrer rapidement ; le ralentissement reste
-        # automatique dès que Vinted répond lentement ou avec un 429.
-        self.delay = max(cfg["pause_min_s"], 0.3)  # s'ajuste tout seul
-
-    def cookie(self, name):
-        try:
-            for c in self.s.cookies.jar:
-                if c.name == name:
-                    return c.value
-        except AttributeError:
-            pass
-        try:
-            return self.s.cookies.get(name)
-        except Exception:
-            return None
-
-    def _warmup(self):
-        r = self.s.get(self.base + "/", timeout=30)
-        self.ready = True
-        if r.status_code != 200:
-            log(f"  ! page d'accueil {self.base} → HTTP {r.status_code}")
-        m = re.search(r'csrf[-_]token\\?"?\s*(?:content=|:)\s*\\?"([^"\\]+)', r.text or "", re.I)
-        self.csrf = m.group(1) if m else None
-        if not self.cookie("access_token_web"):
-            log("  ! jeton anonyme Vinted (access_token_web) introuvable")
-
-    def _pause(self):
-        time.sleep(self.delay * random.uniform(0.8, 1.25))
-
-    def _api_headers(self):
-        h = {"Accept": "application/json, text/plain, */*",
-             "Origin": self.base, "Referer": self.base + "/",
-             # Le flux direct doit recevoir la réponse actuelle, jamais une
-             # réponse conservée par un proxy ou le cache HTTP.
-             "Cache-Control": "no-cache, no-store, max-age=0",
-             "Pragma": "no-cache"}
-        tok = self.cookie("access_token_web")
-        if tok:
-            h["Authorization"] = f"Bearer {tok}"
-        anon = self.cookie("anon_id")
-        if anon:
-            h["X-Anon-Id"] = anon
-        if self.csrf:
-            h["X-Csrf-Token"] = self.csrf
-        return h
-
-    def _request(self, url, params=None, api=False, _retry=True):
-        if not self.ready:
-            self._warmup()
-        self._pause()
-        headers = self._api_headers() if api else {"Accept": "text/html,application/xhtml+xml,*/*;q=0.8"}
-        r = self.s.get(url, params=params, headers=headers, timeout=30)
-        self.last_status = r.status_code
-        if r.status_code == 200:
-            # tout va bien : on accélère doucement
-            self.delay = max(self.cfg["pause_min_s"], self.delay * 0.93)
-        if r.status_code in (401, 403):
-            # jeton expiré ou bloqué : on repart d'une session neuve
-            self.s.cookies.clear()
-            self.ready = False
-            if _retry and self.inline_retry:
-                time.sleep(5)
-                return self._request(url, params, api, _retry=False)
-        if r.status_code == 429:
-            # Vinted freine : on ralentit franchement, puis on réessaie une fois
-            self.delay = min(self.cfg["pause_max_s"], max(self.delay * 2.5, 5))
-            if _retry and self.inline_retry:
-                wait = self.delay * 3
-                log(f"  ! Vinted freine (429) : rythme ralenti à {self.delay:.1f} s, reprise dans {wait:.0f} s")
-                time.sleep(wait)
-                return self._request(url, params, api, _retry=False)
-        return r
-
-    def search(self, params):
-        return self._request(self.api + "/svc-catalogue/items", params=params, api=True)
-
-    def page(self, path):
-        return self._request(self.base + path)
+        raise PermissionError('Accès automatisé Vinted non autorisé dans cette version de comparaison')
 
 
 _clients = {}
@@ -1031,3 +950,4 @@ if __name__ == "__main__":
         main()
     except KeyboardInterrupt:
         print("\nArrêt.")
+

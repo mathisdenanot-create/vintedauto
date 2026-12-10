@@ -439,16 +439,10 @@ class Feed:
             est, n, scope, margin, deal = appraise(self.con, self.cfg, w.name, d["brand"], d["price"], d.get("total"))
             try:
                 purchase_on_new_item(self.con, self.log, {
-                    "id": d.get("id"),
-                    "title": d.get("title"),
-                    "brand": d.get("brand"),
-                    "size": d.get("size"),
-                    "condition": d.get("condition"),
-                    "price": d.get("price"),
-                    "currency": d.get("currency") or "EUR",
-                    "url": d.get("url"),
-                    "seller_country": d.get("seller_country"),
-                    "seller_rating": d.get("seller_rating"),
+                    "id": d.get("id"), "title": d.get("title"), "brand": d.get("brand"),
+                    "size": d.get("size"), "condition": d.get("condition"), "price": d.get("price"),
+                    "currency": d.get("currency") or "EUR", "url": d.get("url"),
+                    "seller_country": d.get("seller_country"), "seller_rating": d.get("seller_rating"),
                     "category": str(d.get("catalog_id") or ""),
                 })
             except Exception:
@@ -560,3 +554,4 @@ def run(log, on_new=None, stop=None):
             feed.con.close()
         except Exception:
             pass
+

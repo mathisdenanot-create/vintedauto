@@ -26,3 +26,4 @@ def notify(con, log, client_id: str, event: str, payload: dict) -> None:
         con.commit()
     except Exception:
         pass
+

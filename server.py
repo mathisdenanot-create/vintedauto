@@ -23,18 +23,26 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import tracker as T  # noqa: E402
 import live as L  # noqa: E402
 import discovery as D  # noqa: E402
+import pepites as P  # noqa: E402
 import filtres as F  # noqa: E402
 import bots as B  # noqa: E402
 import ui_filtres as UF  # noqa: E402
+import ui_opportunites as UO  # noqa: E402
 import ui_achat as UA  # noqa: E402
+import ui_settings as US  # noqa: E402
 from purchase.api import handle_purchase_api  # noqa: E402
+from purchase.security import guard  # noqa: E402
 from purchase.worker import worker_loop as purchase_worker_loop  # noqa: E402
+from purchase import connect as purchase_connect  # noqa: E402
+from purchase.db import insert as purchase_insert, now_iso as purchase_now_iso  # noqa: E402
+from purchase.api import _client_payload as purchase_client_payload  # noqa: E402
 
 PORT = 8765
 LOGS = collections.deque(maxlen=300)
 STATE = {"running": False, "last_end": None, "next": None}
 WAKE = threading.Event()
 STARTED_AT = time.time()
+PURCHASE_CONNECT = purchase_connect
 
 
 def log(msg):
@@ -122,6 +130,34 @@ def exploration_worker(stop):
         stop.wait(min(10, max(1, int(T.load_config().get("exploration_pause_s", 20)))))
 
 
+def pepite_worker(stop, factory=None):
+    """Pépites : marques peu connues à forte demande. Une action par tour, à rythme lent (pepites.py)."""
+    while not stop.is_set():
+        con = None
+        try:
+            cfg = T.load_config()
+            con = T.db()
+            res = P.run_once(con, cfg, factory=factory)
+            if res.get("error"):
+                log(f"Pépites : {res['error']} (pause)")
+            elif res.get("action") == "mesure":
+                verdict = {"grand_public": "grand public, exclue", "observation": "mise en observation",
+                           "trop_bon_marche": "trop bon marché, exclue", "confidentielle": "trop confidentielle",
+                           "introuvable": "introuvable"}.get(res["status"], res["status"])
+                log(f"Pépites : « {res['brand']} » {res['supply']} annonces sur Vinted → {verdict}")
+            elif res.get("action") == "decouverte" and res.get("new"):
+                log(f"Pépites : recherche « {res['query']} » p.{res['page']} → {res['new']} nouvelle(s) marque(s) "
+                    f"({', '.join(res['brands'])}{'…' if res['new'] > len(res['brands']) else ''})")
+            elif res.get("action") == "verification" and res.get("checked"):
+                log("Pépites : " + ", ".join(f"{k} {v}" for k, v in sorted(res["result"].items())))
+        except Exception as e:
+            log(f"Erreur pépites : {e}")
+        finally:
+            if con is not None:
+                con.close()
+        stop.wait(min(10, max(1, float(T.load_config().get("pepite_pause_s", 45)))))
+
+
 class Background:
     """Analyse des ventes + flux direct, supervisés : un fil qui meurt est relancé (et compté), un fil figé
     est signalé dans /api/health. `start()` après un redémarrage reprend où les données s'étaient arrêtées
@@ -131,11 +167,13 @@ class Background:
         self.stop_event = threading.Event()
         self.check_every = check_every
         self.threads = {}
-        self.restarts = {"analysis": 0, "live": 0, "purchase": 0}
         self.targets = {"analysis": lambda: worker(self.stop_event),
                         "live": lambda: L.run(log, stop=self.stop_event),
                         "exploration": lambda: exploration_worker(self.stop_event),
+                        "pepites": lambda: pepite_worker(self.stop_event),
                         "purchase": lambda: purchase_worker_loop(log, self.stop_event)}
+        # Un compteur par fil : un fil ajouté plus tard ne doit jamais faire planter le superviseur.
+        self.restarts = {name: 0 for name in self.targets}
 
     def _spawn(self, name):
         def run():
@@ -162,7 +200,7 @@ class Background:
         while not self.stop_event.wait(self.check_every):
             for name, t in list(self.threads.items()):
                 if not t.is_alive() and not self.stop_event.is_set():
-                    self.restarts[name] += 1
+                    self.restarts[name] = self.restarts.get(name, 0) + 1
                     log(f"Fil « {name} » relancé automatiquement ({self.restarts[name]} fois)")
                     self._spawn(name)
 
@@ -188,8 +226,8 @@ class Background:
             "live": {"alive": self.threads.get("live") is not None and self.threads["live"].is_alive(),
                      "restarts": self.restarts["live"], "last_beat": live_beat,
                      "stalled": bool(live_beat and now - live_beat > live_stall)},
-            "purchase": {"alive": self.threads.get("purchase") is not None and self.threads["purchase"].is_alive(),
-                         "restarts": self.restarts["purchase"]},
+            **{name: {"alive": self.threads.get(name) is not None and self.threads[name].is_alive(),
+                      "restarts": self.restarts.get(name, 0)} for name in ("exploration", "pepites", "purchase")},
         }
 
 
@@ -244,18 +282,81 @@ SEX_TERMS = ("homme", "femme", "garçon", "fille", "enfant", "bébé", "unisex",
 SEMANTIC_WORDS = set(PRODUCT_TYPES) | PRODUCT_DETAILS | set(SEX_TERMS)
 
 
-def opportunity_rows(con, limit=30):
+class FilterBrands:
+    """Marques déjà ciblées par tes filtres : identifiant de marque dans l'URL, ou nom de la marque dans le nom
+    ou le texte de recherche du filtre (mot entier : « lee » n'exclut pas « fleece »)."""
+
+    def __init__(self, con):
+        self.keys, self.corpus = set(), []
+        labels = {}
+        try:
+            labels = F.labels(con, "brand")
+        except Exception:
+            pass
+        for t in con.execute("SELECT name, url FROM trackers WHERE name NOT LIKE '\\_\\_%' ESCAPE '\\'").fetchall():
+            text = (t["name"] or "").lower()
+            try:
+                c = F.criteria_from_url(t["url"])
+                text += " " + (c.get("search_text") or "").lower()
+                for bid in c.get("brand") or []:
+                    if labels.get(str(bid)):
+                        self.keys.add(P.norm(labels[str(bid)]))
+                    for r in con.execute("SELECT DISTINCT brand FROM items WHERE brand_id=?", (int(bid),)):
+                        self.keys.add(P.norm(r[0]))
+            except (TypeError, ValueError):
+                pass
+            self.corpus.append(" " + re.sub(r"[^\w&'’-]+", " ", text) + " ")
+
+    def __contains__(self, brand):
+        key = P.norm(brand)
+        if not key or key in self.keys:
+            return bool(key)
+        needle = " " + re.sub(r"[^\w&'’-]+", " ", key) + " "
+        if any(needle in c for c in self.corpus):
+            return True
+        # Même famille : « Barbour International » quand un filtre cible « barbour ».
+        words = key.split()
+        if len(words) >= 2 and len(words[0]) >= 5:
+            head = " " + words[0] + " "
+            return any(head in c for c in self.corpus) or any(k.split()[0] == words[0] for k in self.keys if k)
+        return False
+
+
+def big_brands(con, cfg=None):
+    """Marques grand public : liste `marques_grand_public` + marques mesurées au-dessus de pepite_offre_max."""
+    cfg = cfg or T.load_config()
+    out = set(P.mainstream(cfg))
+    try:
+        P.ensure(con)
+        out |= {r[0] for r in con.execute("SELECT key FROM pep_brands WHERE status='grand_public'")}
+    except Exception:
+        pass
+    return out
+
+
+def prix_min(cfg=None):
+    """Prix médian minimum pour qu'une niche ou une marque soit proposée : en dessous, pas de bénéfice possible."""
+    return float((cfg or T.load_config()).get("opportunite_prix_min", 25))
+
+
+def opportunity_rows(con, limit=30, cfg=None, include_big=False):
     """Classe les niches observées localement, sans prétendre extrapoler tout Vinted.
 
     Le score favorise une demande mesurée (vendues / toutes les annonces
     observées), un délai court et un volume suffisant. Les actives restent dans
     le dénominateur : une niche avec beaucoup d'offre ne peut pas dominer.
     """
+    pmin = prix_min(cfg)
+    big = set() if include_big else big_brands(con, cfg)
+    mine = FilterBrands(con)
     rows = con.execute("SELECT title, brand, price, status, first_seen, sold_at, tracker FROM items").fetchall()
     groups = collections.defaultdict(list)
     for r in rows:
         brand = (r["brand"] or "Sans marque").strip()
-        groups[("marque", brand)].append(r)
+        if P.norm(brand) in big:
+            continue  # objectif : des marques moins connues (lien « afficher les grandes marques » sur la page)
+        if brand not in mine and brand.lower() != "sans marque":
+            groups[("marque", brand)].append(r)   # une marque déjà dans tes filtres n'est pas une découverte
         words = re.findall(r"[A-Za-zÀ-ÿ0-9][A-Za-zÀ-ÿ0-9'-]{2,}", (r["title"] or "").lower())
         for word in dict.fromkeys(words):
             if word in NICHE_STOP or word.isdigit() or word not in SEMANTIC_WORDS:
@@ -275,6 +376,8 @@ def opportunity_rows(con, limit=30):
         volume = min(1, math.log1p(len(sold)) / math.log1p(30))
         score = round(100 * rate * speed * volume)
         prices = [r["price"] for r in sold if r["price"] is not None]
+        if med(prices) is None or med(prices) < pmin:
+            continue  # se vend, mais trop bon marché pour dégager un bénéfice
         out.append({"kind": kind, "name": name, "total": len(rs), "closed": len(rs), "sold": len(sold),
                     "active": sum(r["status"] == "active" for r in rs), "rate": rate, "days": med(days),
                     "price": med(prices), "score": score,
@@ -283,7 +386,7 @@ def opportunity_rows(con, limit=30):
     return out[:limit]
 
 
-def product_trend_rows(con, cfg=None, limit=30):
+def product_trend_rows(con, cfg=None, limit=30, include_big=False):
     """Niches produit fines : marque + public + catégorie + détail discriminant.
 
     Les couleurs, tailles et états ne participent jamais à la signature : ils
@@ -292,10 +395,14 @@ def product_trend_rows(con, cfg=None, limit=30):
     rows = con.execute("SELECT title, brand, price, status, first_seen, sold_at, tracker FROM items").fetchall()
     groups = collections.defaultdict(list)
     cfg = cfg or {}
+    big = set() if include_big else big_brands(con, cfg or None)
+    mine = FilterBrands(con)
     for r in rows:
         title = (r["title"] or "").lower()
         types = [p for p in PRODUCT_TYPES if re.search(r"(?<![a-z])" + re.escape(p) + r"(?![a-z])", title)]
         brand = (r["brand"] or "Sans marque").strip()
+        if P.norm(brand) in big or brand in mine:
+            continue
         brand_words = set(re.findall(r"[a-zà-ÿ]+", brand.lower()))
         sex = next((s for s in SEX_TERMS if re.search(r"(?<![a-z])" + re.escape(s) + r"(?![a-z])", title)), "mixte")
         details = [w for w in re.findall(r"[A-Za-zÀ-ÿ0-9][A-Za-zÀ-ÿ0-9'-]{2,}", title)
@@ -309,6 +416,8 @@ def product_trend_rows(con, cfg=None, limit=30):
         if len(sold) < 3 or len(rs) < 20:
             continue
         resale = med([r["price"] for r in sold])
+        if resale is None or resale < prix_min(cfg):
+            continue
         days = []
         for r in sold:
             try:
@@ -337,7 +446,7 @@ def product_trend_rows(con, cfg=None, limit=30):
     return out[:limit]
 
 
-def category_trend_rows(con, limit=12):
+def category_trend_rows(con, limit=12, cfg=None):
     """Signaux de tendance récents par catégorie et public.
 
     La fenêtre glissante évite qu'un vieux stock domine le diagnostic « en ce
@@ -368,37 +477,30 @@ def category_trend_rows(con, limit=12):
             except (TypeError, ValueError, OverflowError):
                 pass
         prices = [r["price"] for r in sold if r["price"] is not None]
+        if med(prices) is None or med(prices) < prix_min(cfg):
+            continue  # catégorie trop bon marché pour revendre avec bénéfice
         rate = (len(sold) + 1) / (len(rs) + 2)
         out.append({"name": f"{typ} · {sex}", "type": typ, "sex": sex, "sold": len(sold),
                     "observed": len(rs), "rate": rate, "days": med(days), "price": med(prices)})
     return sorted(out, key=lambda x: (x["rate"], x["sold"], -x["observed"]), reverse=True)[:limit]
 
 
-def discovery_candidates(con, limit=12):
+def discovery_candidates(con, limit=12, cfg=None, include_big=False):
     """Pistes inédites découvertes hors des filtres, sans les vendre comme des faits.
 
     Le signal est une combinaison d'offre observée, favoris moyens et prix
     affiché. Il sert à proposer une nouvelle recherche ; il n'entre jamais dans
     le taux de vente tant qu'une disparition n'a pas été vérifiée.
     """
-    # Seules les marques explicitement demandées dans les recherches sont
-    # exclues. Une recherche générique « pull » peut contenir des centaines de
-    # marques : elles restent donc éligibles comme découvertes.
-    explicit = set()
-    for row in con.execute("SELECT name, url FROM trackers WHERE name NOT LIKE '__%'").fetchall():
-        text = f"{row['name']} {row['url']}".lower()
-        try:
-            _, params = T.url_to_params(row["url"])
-            text += " " + str(params.get("search_text", "")).lower()
-        except (TypeError, ValueError):
-            pass
-        explicit.add(text)
+    mine = FilterBrands(con)   # marques déjà ciblées par tes filtres : pas des découvertes
     rows = con.execute("""SELECT brand, title, price, favs FROM items
                          WHERE tracker='__exploration__' AND status='active'""").fetchall()
+    big = set() if include_big else big_brands(con, cfg)
+    rows = [r for r in rows if P.norm(r["brand"]) not in big]
     groups = collections.defaultdict(list)
     for r in rows:
         brand = (r["brand"] or "Sans marque").strip()
-        if brand.lower() == "sans marque" or any(brand.lower() in corpus for corpus in explicit):
+        if brand.lower() == "sans marque" or brand in mine:
             continue
         title = (r["title"] or "").lower()
         typ = next((p for p in PRODUCT_TYPES if re.search(r"(?<![a-z])" + re.escape(p) + r"(?![a-z])", title)), None)
@@ -410,6 +512,8 @@ def discovery_candidates(con, limit=12):
     out = []
     for (brand, typ), rs in groups.items():
         prices = [float(r["price"]) for r in rs if r["price"] is not None]
+        if med(prices) is None or med(prices) < prix_min(cfg):
+            continue  # prix affichés trop bas : pas de bénéfice possible
         favs = [int(r["favs"]) for r in rs if r["favs"] is not None]
         # Une découverte doit avoir un minimum de profondeur avant d'être
         # proposée à quelqu'un qui débute : une ou deux annonces ne suffisent
@@ -588,6 +692,9 @@ padding:9px 14px;border-radius:10px;cursor:pointer;text-decoration:none;display:
 .bar em{font-style:normal;font-size:11px;color:var(--mute)}
 .bar b{font-size:11px;font-weight:600}
 table{width:100%;border-collapse:collapse}
+.table-scroll{overflow-x:auto;-webkit-overflow-scrolling:touch;max-width:100%}
+.table-scroll table{min-width:640px}
+.card.pep{border-color:#3b4a1a}
 th,td{text-align:left;padding:9px 8px;border-bottom:1px solid var(--line);font-size:13.5px}
 th{font-size:12px;color:var(--mute);font-weight:500}
 td.n,th.n{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
@@ -732,6 +839,7 @@ body>.app>aside .nav{white-space:nowrap;padding:7px 10px;flex:none}body>.app>asi
 @media(max-width:640px){main{padding:22px 14px 48px}.top{flex-direction:column}.filter-form-grid{grid-template-columns:1fr}
 .fgrid{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.fb{padding:10px}.ft{font-size:12.5px}.fp b{font-size:16px}}
 """
+CSS += UO.CSS
 CSS += UF.CSS
 
 
@@ -763,8 +871,8 @@ def layout(con, active, title, body, msg="", kind="ok"):
   <a class="logo" href="/"><span class="mark">VT</span>Vinted Tracker</a>
   <a class="nav {'on' if active == '__feed' else ''}" href="/feed"><span class="t">Flux direct</span><span class="hdot {L.health()[0]}" id="hdot" title="{esc(L.health()[1])}"></span></a>
   <a class="nav {'on' if active == '__filters' else ''}" href="/filters"><span class="t">Filtres d'achat</span></a>
-  <a class="nav {'on' if active == '__purchase' else ''}" href="/purchase"><span class="t">Achat auto</span></a>
   <a class="nav {'on' if active == '__opportunities' else ''}" href="/opportunities"><span class="t">Opportunités</span></a>
+  <a class="nav {'on' if active == '__settings' else ''}" href="/settings"><span class="t">Réglages</span></a>
   <a class="nav {'on' if active == '__home' else ''}" href="/"><span class="t">Vue d'ensemble</span></a>
   <div class="navh">Trackers</div>
   {nav or '<div class="sub" style="padding:0 10px">Aucun tracker</div>'}
@@ -774,7 +882,7 @@ def layout(con, active, title, body, msg="", kind="ok"):
     <form method="post" action="/run"><button class="btn full" type="submit">Analyser maintenant</button></form>
   </div>
 </aside>
-<main>{banner}{body}</main></div>
+<main><div class="warn">Mode comparaison local : collecte live et achats automatiques désactivés.</div>{banner}{body}</main></div>
 <script>
 let wasRunning={str(running).lower()};
 async function poll(){{try{{const s=await (await fetch('/api/state')).json();
@@ -876,20 +984,19 @@ def page_home(con, cfg):
     return layout(con, "__home", "Vue d'ensemble", body)
 
 
-def page_opportunities(con, cfg):
-    rows = opportunity_rows(con, 40)
-    trends = product_trend_rows(con, cfg, 30)
-    categories = category_trend_rows(con, 12)
-    candidates = discovery_candidates(con, 12)
+def page_opportunities(con, cfg, include_big=False):
+    rows = opportunity_rows(con, 40, cfg, include_big)
+    trends = product_trend_rows(con, cfg, 30, include_big)
+    categories = category_trend_rows(con, 12, cfg)
+    candidates = discovery_candidates(con, 12, cfg, include_big)
+    pmin_txt = f"{prix_min(cfg):.0f} €"
     coverage = D.coverage(con)
-    brand = [r for r in rows if r["kind"] == "marque"]
     words = [r for r in rows if r["kind"] == "mot"]
     def table(data):
         if not data:
             return '<div class="empty">Pas encore assez de ventes mesurées. Laisse les filtres tourner pour construire une base fiable.</div>'
         trs = []
         for r in data:
-            q = quote(r["name"])
             url = f"https://www.vinted.fr/catalog?search_text={quote(r['name'])}&order=newest_first"
             trs.append(f'<tr><td><b>{esc(r["name"])}</b><br><span class="foot">{r["kind"]} · {r["active"]} actives</span></td>'
                        f'<td class="n"><b>{r["score"]}/100</b></td><td class="n">{r["sold"]} / {r["closed"]}</td>'
@@ -908,36 +1015,49 @@ def page_opportunities(con, cfg):
                        f'<td class="n">{eur(r["resale"])}</td><td class="n"><b>{eur(r["buy"])}</b></td>'
                        f'<td class="n">{duration(r["days"])}</td><td><a class="btn" href="{url}" target="_blank">Tester ↗</a></td></tr>')
         return '<div class="table-scroll"><table><thead><tr><th>Produit précis</th><th class="n">Ventes / annonces</th><th class="n">Taux</th><th class="n">Revente médiane</th><th class="n">Achat max conseillé</th><th class="n">Délai</th><th></th></tr></thead><tbody>'+''.join(trs)+'</tbody></table></div>'
-    def candidate_table(data):
+    def queries_table(data):
         if not data:
-            return '<div class="empty">Pas encore assez de signaux hors filtres. L’exploration continue.</div>'
-        trs = []
-        for r in data:
-            q = quote(f"{r['brand']} {r['type']}")
-            url = f"https://www.vinted.fr/catalog?search_text={q}&order=newest_first"
-            create = f"/filters/new?discover={q}"
-            trs.append(f'<tr><td><b>{esc(r["brand"])} · {esc(r["type"])}</b><br><span class="foot">{r["count"]} annonces observées · signal offre uniquement</span></td>'
-                       f'<td class="n"><b>{r["score"]}/100</b></td><td class="n">{r["avg_favs"]:.1f}</td>'
-                       f'<td class="n">{eur(r["price"])}</td><td><a class="btn" href="{create}">Créer le filtre ↗</a> <a class="btn" href="{url}" target="_blank">Voir Vinted</a></td></tr>')
-        return '<div class="table-scroll"><table><thead><tr><th>Marque / catégorie</th><th class="n">Signal</th><th class="n">Favoris moyens</th><th class="n">Prix affiché médian</th><th></th></tr></thead><tbody>'+''.join(trs)+'</tbody></table></div>'
+            return '<div class="empty">La recherche de nouvelles marques démarre.</div>'
+        kinds = {"base": "type de produit", "categorie": "catégorie d’une marque prometteuse", "type": "type de produit"}
+        trs = "".join(f'<tr><td><b>{esc(q["label"])}</b><br><span class="foot">{kinds.get(q["kind"], q["kind"])}</span></td>'
+                      f'<td class="n">{q["runs"]}</td><td class="n">{q["brands_new"]}</td><td class="n">{q["observation"]}</td>'
+                      f'<td class="n"><b>{q["pepites"]}</b></td><td class="n">{q["page"]}</td></tr>' for q in data)
+        return ('<div class="table-scroll"><table><thead><tr><th>Recherche</th><th class="n">Passages</th>'
+                '<th class="n">Nouvelles marques</th><th class="n">En observation</th><th class="n">Pépites</th>'
+                '<th class="n">Prochaine page</th></tr></thead><tbody>' + trs + "</tbody></table></div>")
     def category_table(data):
         if not data:
             return '<div class="empty">Pas encore assez de données par catégorie. L’exploration continue.</div>'
         trs = ''.join(f'<tr><td><b>{esc(r["name"])}</b></td><td class="n"><b>{r["sold"]}</b> / {r["observed"]}</td>'
                       f'<td class="n">{pct(r["rate"])}</td><td class="n">{duration(r["days"])}</td><td class="n">{eur(r["price"])}</td></tr>' for r in data)
         return '<div class="table-scroll"><table><thead><tr><th>Catégorie / public</th><th class="n">Ventes / annonces</th><th class="n">Taux observé</th><th class="n">Délai médian</th><th class="n">Prix vendu médian</th></tr></thead><tbody>'+trs+'</tbody></table></div>'
-    body = f'''<div class="top"><div><h1>Opportunités de niches</h1>
-      <p class="sub">Classement construit sur les annonces et ventes réellement observées dans ta collecte.</p></div>
-      <a class="btn" href="/filters/new">+ Créer un filtre</a></div>
-    <div class="warn">Exploration publique indépendante : {coverage['queries']} catégories tournées ({esc(coverage['categories'])}), {coverage['items']} annonces hors filtres observées, {coverage['brands']} marques découvertes. Les annonces actives sont des signaux d'offre ; seules les pages vérifiées sont comptées comme ventes. La couverture s'élargit progressivement, elle n'est pas une promesse d'exhaustivité instantanée.</div>
-    <div class="kpis"><div class="kpi hl"><span>Meilleure marque</span><b>{esc(brand[0]["name"]) if brand else '—'}</b><small>{brand[0]["score"] if brand else '—'}/100</small></div>
-    <div class="kpi"><span>Meilleur mot-clé</span><b>{esc(words[0]["name"]) if words else '—'}</b><small>{words[0]["score"] if words else '—'}/100</small></div>
-    <div class="kpi"><span>Niches classées</span><b>{len(rows)}</b><small>avec au moins 2 ventes</small></div></div>
-    <div class="card"><h2>Signaux de tendance · 7 derniers jours</h2><p class="h2s">Catégories et publics qui tournent le mieux dans les annonces analysées récemment. Ce sont des signaux observés, pas une part officielle de Vinted.</p>{category_table(categories)}</div>
-    <div class="card"><h2>Top tendances produit</h2><p class="h2s">Niches précises observées. Achat max = revente médiane − marge cible − risque d’invendu − coûts opérationnels. Les niches avec peu de données sont exclues.</p>{trend_table(trends)}</div>
-    <div class="card"><h2>Marques à découvrir</h2><p class="h2s">Marques absentes de tes filtres, repérées dans l’exploration publique. Ce sont des pistes à tester : les favoris indiquent l’intérêt, pas une vente.</p>{candidate_table(candidates)}</div>
-    <div class="card"><h2>Marques à surveiller</h2><p class="h2s">Demande mesurée, vitesse de vente et prix de revente.</p>{table(brand)}</div>
-    <div class="card"><h2>Mots-clés à tester</h2><p class="h2s">Les termes qui reviennent dans les annonces vendues avec un signal suffisant.</p>{table(words)}</div>'''
+    pep, pep_watch, pep_counts = P.ranking(con, cfg, 20)
+    offre_max_txt = f"{int(cfg.get('pepite_offre_max', 15000)):,}".replace(",", "\u202f")  # hors f-string : Python 3.11
+    offre_min_txt = f"{int(cfg.get('pepite_offre_min', 300)):,}".replace(",", "\u202f")
+    pep_queries = P.top_queries(con, cfg, 8)
+    # Marques d'abord : une liste unique, sans tes filtres, sans grandes marques ni trop bon marché.
+    big = set() if include_big else big_brands(con, cfg)
+    brands = UO.unify(con, cfg, FilterBrands(con), big, prix_min(cfg), rows, candidates, pep, pep_watch)
+    counts = (f"Recherche continue : {pep_counts.get('recherches', 0)} recherches ({pep_counts.get('passages', 0)} passages) · "
+              f"{pep_counts.get('observation', 0)} marques suivies · {pep_counts.get('grand_public', 0)} grand public · "
+              f"{pep_counts.get('confidentielle', 0)} trop confidentielles · {pep_counts.get('trop_bon_marche', 0)} trop bon marché · "
+              f"{pep_counts.get('annonces', 0)} annonces suivies, {pep_counts.get('verifiees', 0)} vérifiées · "
+              f"exploration publique : {coverage['items']} annonces, {coverage['brands']} marques. "
+              f"Seuils : entre {offre_min_txt} et {offre_max_txt} annonces sur Vinted, prix médian ≥ {pmin_txt}.")
+    secondary = f'''
+    <details class="card op-more"><summary>Produits précis qui se vendent</summary>
+      <p class="h2s">Marque + public + type + détail, hors marques de tes filtres et grandes marques.</p>{trend_table(trends)}</details>
+    <details class="card op-more"><summary>Catégories qui tournent · 7 derniers jours</summary>
+      <p class="h2s">Signaux observés dans les annonces analysées récemment, pas une part officielle de Vinted.</p>{category_table(categories)}</details>
+    <details class="card op-more"><summary>Mots-clés à tester</summary>
+      <p class="h2s">Termes qui reviennent dans les annonces vendues.</p>{table(words)}</details>
+    <details class="card op-more"><summary>Comment l’outil cherche de nouvelles marques</summary>
+      <p class="h2s">En continu, une recherche à la fois. Chaque recherche est notée selon ce qu’elle rapporte (nouvelles
+      marques, marques en observation, pépites) : les plus productives repassent plus souvent, les autres restent essayées.
+      Chaque passage lit la page suivante (jusqu’à {int(cfg.get("pepite_pages_max", 5))}), là où apparaissent les marques moins
+      fréquentes. Quand une marque devient prometteuse, sa catégorie Vinted devient une nouvelle recherche pour trouver ses
+      voisines.</p>{queries_table(pep_queries)}</details>'''
+    body = UO.render(cfg, brands, counts, prix_min(cfg), include_big, secondary)
     return layout(con, "__opportunities", "Opportunités", body)
 
 
@@ -1114,6 +1234,7 @@ def page_feed(con, cfg):
       <label class="chk"><input type="checkbox" id="snd" checked> Son</label>
       <button class="btn" id="perm" type="button" hidden>Autoriser les notifications du navigateur</button>
       <button class="btn" id="notifToggle" type="button" aria-pressed="true">Notifications : activées</button>
+      <a class="btn" href="/purchase">Achats manuels</a>
     </div>
     <div class="dpills" id="dpills" hidden></div>
     <p class="hint" id="nhint"></p>
@@ -1398,6 +1519,13 @@ f.addEventListener('input',()=>{{clearTimeout(t);t=setTimeout(up,250);}});up();}
 # ================================================================ serveur
 
 class Handler(BaseHTTPRequestHandler):
+    def end_headers(self):
+        self.send_header('X-Content-Type-Options', 'nosniff')
+        self.send_header('X-Frame-Options', 'DENY')
+        self.send_header('Referrer-Policy', 'no-referrer')
+        self.send_header('Cache-Control', 'no-store')
+        super().end_headers()
+
     def log_message(self, *a):
         pass
 
@@ -1593,9 +1721,7 @@ class Handler(BaseHTTPRequestHandler):
             con.close()
 
     def do_OPTIONS(self):
-        if not self.bot_route("OPTIONS"):
-            self.send_response(404)
-            self.end_headers()
+        self.send_error(403)
 
     def form(self):
         n = int(self.headers.get("Content-Length") or 0)
@@ -1604,15 +1730,10 @@ class Handler(BaseHTTPRequestHandler):
         return {k: v[0].strip() for k, v in q.items()}
 
     def do_GET(self):
+        if not guard(self):
+            return
         u = urlparse(self.path)
         q = {k: v[0] for k, v in parse_qs(u.query).items()}
-        if u.path.startswith('/api/purchase/'):
-            con = T.db()
-            try:
-                if handle_purchase_api(self, con, log, 'GET', self.path):
-                    return
-            finally:
-                con.close()
         if u.path == "/api/health":
             con = T.db()
             try:
@@ -1621,7 +1742,6 @@ class Handler(BaseHTTPRequestHandler):
                 items = con.execute("SELECT COUNT(*) FROM items").fetchone()[0]
                 sold = con.execute("SELECT COUNT(*) FROM items WHERE status='sold'").fetchone()[0]
                 bots_status = {k: {x: v[x] for x in ("state", "connected", "text")} for k, v in B.statuses(con).items()}
-                purchase_counts = {r[0]: r[1] for r in con.execute("SELECT status, COUNT(*) FROM purchase_jobs GROUP BY status").fetchall()}
             finally:
                 con.close()
             live_state = L.STATE
@@ -1643,7 +1763,6 @@ class Handler(BaseHTTPRequestHandler):
                                                          "outage_since", "last_recovery")},
                 "domains": L.health_domains(),
                 "threads": BACKGROUND[0].status() if BACKGROUND[0] else None,
-                "purchase": {"enabled": bool(cfg.get("purchase_enabled")), "global_kill_switch": bool(cfg.get("purchase_global_kill_switch")), "jobs": purchase_counts},
             }, ensure_ascii=False, default=str).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -1661,8 +1780,13 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(data)
             return
         if u.path.startswith("/api/bots/"):
-            if not self.bot_route("GET"):
-                self.send_json({"error": "introuvable"}, 404)
+            return self.send_json({"error":"legacy_endpoint_disabled"},410)
+        if u.path.startswith('/api/purchase/'):
+            con = T.db()
+            try:
+                handle_purchase_api(self, con, log, 'GET', self.path)
+            finally:
+                con.close()
             return
         cfg = T.load_config()
         con = T.db()
@@ -1712,6 +1836,8 @@ class Handler(BaseHTTPRequestHandler):
                 html_ = page_feed(con, cfg)
             elif u.path == "/purchase":
                 html_ = layout(con, "__purchase", "Achat auto", UA.page_purchase(con, cfg))
+            elif u.path == "/settings":
+                html_ = layout(con, "__settings", "Réglages", US.page_settings(con, cfg))
             elif u.path == "/":
                 html_ = page_home(con, cfg)
             elif u.path in ("/new", "/filters/new"):
@@ -1719,6 +1845,9 @@ class Handler(BaseHTTPRequestHandler):
                 if q.get("discover"):
                     name = q["discover"].strip()
                     seed_url = "https://www.vinted.fr/catalog?search_text=" + quote(name) + "&order=newest_first"
+                    if q.get("brand_id", "").isdigit():   # pépite : filtre strict par marque
+                        seed_url = f"https://www.vinted.fr/catalog?brand_ids[]={int(q['brand_id'])}&order=newest_first"
+                        F.remember_labels(con, "brand", {q["brand_id"]: name})
                     seed = {"name": name, "folder": "Découvertes", "criteria": F.criteria_from_url(seed_url),
                             "active": True, "live": True, "bot_vtools": False, "bot_kops": False, "meta": {}}
                 html_ = layout(con, "__new", "Nouveau filtre", UF.page_form(con, cfg, data=seed))
@@ -1729,7 +1858,7 @@ class Handler(BaseHTTPRequestHandler):
             elif u.path == "/filters":
                 html_ = layout(con, "__filters", "Filtres d'achat", UF.page_list(con, cfg))
             elif u.path == "/opportunities":
-                html_ = page_opportunities(con, cfg)
+                html_ = page_opportunities(con, cfg, include_big=q.get("grandes") == "1")
             elif u.path == "/t":
                 html_ = page_tracker(con, cfg, q.get("name", ""))
                 if html_ is None:
@@ -1742,60 +1871,24 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             con.close()
 
-
-    def do_PUT(self):
-        origin = self.headers.get("Origin") or ""
-        if origin and not origin.startswith(("http://localhost", "http://127.0.0.1")):
-            return self.send_html("Refusé", 403)
-        if self.path.startswith('/api/purchase/'):
-            con = T.db()
-            try:
-                if handle_purchase_api(self, con, log, 'PUT', self.path):
-                    return
-            finally:
-                con.close()
-        self.send_json({"error": "introuvable"}, 404)
-
-    def do_PATCH(self):
-        origin = self.headers.get("Origin") or ""
-        if origin and not origin.startswith(("http://localhost", "http://127.0.0.1")):
-            return self.send_html("Refusé", 403)
-        if self.path.startswith('/api/purchase/'):
-            con = T.db()
-            try:
-                if handle_purchase_api(self, con, log, 'PATCH', self.path):
-                    return
-            finally:
-                con.close()
-        self.send_json({"error": "introuvable"}, 404)
-
-    def do_DELETE(self):
-        origin = self.headers.get("Origin") or ""
-        if origin and not origin.startswith(("http://localhost", "http://127.0.0.1")):
-            return self.send_html("Refusé", 403)
-        if self.path.startswith('/api/purchase/'):
-            con = T.db()
-            try:
-                if handle_purchase_api(self, con, log, 'DELETE', self.path):
-                    return
-            finally:
-                con.close()
-        self.send_json({"error": "introuvable"}, 404)
     def do_POST(self):
-        if self.path.startswith("/api/bots/"):  # pont des extensions : protégé par jeton, pas par l'origine
-            if not self.bot_route("POST"):
-                self.send_json({"error": "introuvable"}, 404)
+        if not guard(self, mutation=True):
             return
-        origin = self.headers.get("Origin") or ""
-        if origin and not origin.startswith(("http://localhost", "http://127.0.0.1")):
-            return self.send_html("Refusé", 403)
+        try:
+            n = int(self.headers.get('Content-Length') or 0)
+        except ValueError:
+            return self.send_error(400)
+        if n < 0 or n > 65536 or self.headers.get('Transfer-Encoding'):
+            return self.send_error(413)
         if self.path.startswith('/api/purchase/'):
             con = T.db()
             try:
-                if handle_purchase_api(self, con, log, 'POST', self.path):
-                    return
+                handle_purchase_api(self, con, log, 'POST', self.path)
             finally:
                 con.close()
+            return
+        if self.path.startswith(('/purchase/', '/api/bots/')):
+            return self.send_json({'error':'legacy_endpoint_disabled'}, 410)
         f = self.form()
         if self.path.startswith("/filters/") or self.path.startswith("/api/filters/"):
             return self.filters_post(f)
@@ -1885,11 +1978,12 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
-    if not T.HAS_CFFI:
-        log("Attention : curl_cffi absent, Vinted risque de bloquer.")
+    if len(os.environ.get('VINTED_LOCAL_PASSWORD', '')) < 24:
+        raise SystemExit('Définir VINTED_LOCAL_PASSWORD (24 caractères minimum).')
     srv = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
     # Analyse des ventes et flux direct : deux fils indépendants, supervisés (relancés s'ils meurent).
-    bg = Background().start()
+    # No network workers in the comparison build. Historical analytics remain available.
+    bg = Background()
     log(f"Site lancé sur http://localhost:{PORT}")
     try:
         srv.serve_forever()
@@ -1901,3 +1995,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+

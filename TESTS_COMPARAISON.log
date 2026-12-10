@@ -1,0 +1,1 @@
+Relance locale de la suite test_correction.py : 26 tests exécutés, 26 réussis, 0 échec. Aucun accès réseau Vinted ni achat. Suite ciblée sur les modules de remplacement, pas le serveur amont fusionné. Commande : PYTHONPATH=replacements python -m unittest discover -s tests -p test_correction.py -v

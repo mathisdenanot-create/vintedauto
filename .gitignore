@@ -1,0 +1,24 @@
+# Données locales et fichiers générés : ne jamais publier les annonces suivies.
+*.db
+*.db-shm
+*.db-wal
+rapport.html
+tracker.log
+service.log
+service-error.log
+diag/
+*.zip
+__pycache__/
+.DS_Store
+
+# Configuration locale : utiliser config.example.json comme modèle.
+config.json
+config.json.tmp
+artifacts/
+
+.env
+.env.*
+!.env.example
+.venv/
+data/
+*.sqlite*

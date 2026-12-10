@@ -40,3 +40,4 @@ def decrypt_json(blob: bytes):
     if not blob:
         return None
     return json.loads(decrypt_bytes(blob).decode("utf-8"))
+

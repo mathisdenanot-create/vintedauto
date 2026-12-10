@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from datetime import datetime, timedelta, timezone
 from .db import fetch_one
 
@@ -51,3 +53,5 @@ def check_limits(con, client: dict, amount_eur: float, now: datetime | None = No
     if monthly > 0 and snap["monthly_spent_eur"] + amount > monthly + 1e-9:
         return False, "plafond_mensuel_depasse"
     return True, None
+
+
